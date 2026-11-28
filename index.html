@@ -3515,6 +3515,7 @@ input[type="range"].slider:disabled { cursor: default; }
     state.pb = Object.assign({}, state.pb, { position: pos });
     state.pbAt = performance.now();
     updateProgress();
+    mediaPosition();
     if (state.view && state.view.type === 'lyrics') syncLyrics(true);
   }
   function playFromRow(i) {
@@ -3922,6 +3923,7 @@ input[type="range"].slider:disabled { cursor: default; }
     $('t-now').textContent = '0:00'; $('t-end').textContent = '0:00';
     setDeviceLabel(null);
     setVolumeSlider(null);
+    syncMediaSession(null);
     observe(null);
     if (had !== null) onTrackChanged(null);
     markPlayingContext();
@@ -4027,6 +4029,7 @@ input[type="range"].slider:disabled { cursor: default; }
 
     if (pb.playing) startTick(); else stopTick();
     updateProgress();
+    syncMediaSession(pb);
     observe(pb);
     feedUpNext();
     rememberPlayback(pb);
@@ -4057,6 +4060,77 @@ input[type="range"].slider:disabled { cursor: default; }
     if (!pb) return 0;
     if (!pb.playing) return pb.position;
     return Math.min(pb.duration, pb.position + (performance.now() - state.pbAt));
+  }
+
+  // ---------- media keys ----------
+  // Keyboard media keys and the system's media controls go to a page's own playing audio. Spotify's audio
+  // plays inside its own frame (or on another device), so Pane loops a few seconds of silence to own them.
+  const media = { el: null, key: '', waiting: false };
+  function silence() {
+    const rate = 8000, n = rate * 6; // Chrome ignores clips under five seconds
+    const buf = new ArrayBuffer(44 + n), v = new DataView(buf);
+    const tag = (o, s) => { for (let i = 0; i < 4; i++) v.setUint8(o + i, s.charCodeAt(i)); };
+    tag(0, 'RIFF'); v.setUint32(4, 36 + n, true); tag(8, 'WAVE'); tag(12, 'fmt ');
+    v.setUint32(16, 16, true); v.setUint16(20, 1, true); v.setUint16(22, 1, true);
+    v.setUint32(24, rate, true); v.setUint32(28, rate, true); v.setUint16(32, 1, true); v.setUint16(34, 8, true);
+    tag(36, 'data'); v.setUint32(40, n, true);
+    new Uint8Array(buf, 44).fill(128);
+    const a = new Audio(URL.createObjectURL(new Blob([buf], { type: 'audio/wav' })));
+    a.loop = true;
+    return a;
+  }
+  function holdMediaKeys(on) {
+    if (!on) { if (media.el) media.el.pause(); return; }
+    if (!media.el) media.el = silence();
+    if (!media.el.paused) return;
+    media.el.play().catch(() => {
+      // Blocked until the page has been clicked: try again on the next click or key press.
+      if (media.waiting) return;
+      media.waiting = true;
+      const retry = () => {
+        media.waiting = false;
+        removeEventListener('pointerdown', retry, true); removeEventListener('keydown', retry, true);
+        if (state.pb && state.pb.playing) holdMediaKeys(true);
+      };
+      addEventListener('pointerdown', retry, true); addEventListener('keydown', retry, true);
+    });
+  }
+  function mediaPosition() {
+    const pb = state.pb;
+    if (!navigator.mediaSession || !pb || !pb.duration || !navigator.mediaSession.setPositionState) return;
+    try { navigator.mediaSession.setPositionState({ duration: pb.duration / 1000, position: Math.min(pb.duration, currentPos()) / 1000, playbackRate: 1 }); } catch (e) { /* not supported */ }
+  }
+  function syncMediaSession(pb) {
+    const ms = navigator.mediaSession;
+    if (!ms) return;
+    if (!pb || !pb.uri) {
+      media.key = '';
+      ms.metadata = null;
+      ms.playbackState = 'none';
+      holdMediaKeys(false);
+      return;
+    }
+    const key = pb.uri + '|' + pb.name + '|' + pb.images.length;
+    if (key !== media.key) {
+      media.key = key;
+      ms.metadata = new MediaMetadata({
+        title: pb.name, artist: pb.artists, album: pb.album,
+        artwork: pb.images.filter((i) => i && i.url).map((i) => i.width ? { src: i.url, sizes: i.width + 'x' + (i.height || i.width) } : { src: i.url })
+      });
+    }
+    ms.playbackState = pb.playing ? 'playing' : 'paused';
+    mediaPosition();
+    holdMediaKeys(pb.playing);
+  }
+  function wireMediaKeys() {
+    const ms = navigator.mediaSession;
+    if (!ms) return;
+    const on = (action, fn) => { try { ms.setActionHandler(action, fn); } catch (e) { /* action not supported */ } };
+    on('play', () => { if (!state.pb || !state.pb.playing) $('play').click(); });
+    on('pause', () => { if (state.pb && state.pb.playing) $('play').click(); });
+    on('nexttrack', () => $('next').click());
+    on('previoustrack', () => $('prev').click());
+    on('seekto', (d) => { if (state.pb && !$('seek').disabled && typeof d.seekTime === 'number') seekTo(d.seekTime * 1000); });
   }
   function updateProgress() {
     if (state.seeking) return;
@@ -5212,6 +5286,7 @@ input[type="range"].slider:disabled { cursor: default; }
       else if (isRemote()) remoteCommand('/me/player/previous', 'POST');
     });
     $('next').addEventListener('click', skipNext);
+    wireMediaKeys();
     // Shuffle and repeat change what plays next, so the queue is reloaded once Spotify has caught up.
     const setMode = (key, value, path) => {
       if (!state.pb || remoteBlocked()) return;
