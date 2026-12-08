@@ -1043,7 +1043,7 @@ input[type="range"].slider:disabled { cursor: default; }
       <div class="progress">
         <span id="t-now">0:00</span>
         <input class="slider" id="seek" type="range" min="0" max="1" value="0" step="1000" aria-label="Seek" disabled>
-        <span id="t-end">0:00</span>
+        <span id="t-end" title="Time left">0:00</span>
       </div>
     </div>
     <div class="right">
@@ -1134,6 +1134,8 @@ input[type="range"].slider:disabled { cursor: default; }
     const h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
     return h ? `${h}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}` : `${m}:${String(s).padStart(2, '0')}`;
   };
+  // Time left in the song, counting down, as Spotify shows it.
+  const fmtLeft = (pos, dur) => (dur ? '-' + fmtTime(Math.max(0, dur - pos)) : '0:00');
   const fmtDur = (ms) => {
     const mins = Math.round((ms || 0) / 60000);
     if (mins < 60) return `${mins} min`;
@@ -4032,7 +4034,7 @@ input[type="range"].slider:disabled { cursor: default; }
     $('play').title = 'Carry on where you left off';
     const d = Math.max(1, r.duration || 1);
     $('seek').max = d; $('seek').value = Math.min(r.position, d); $('seek').style.setProperty('--p', (Math.min(r.position, d) / d * 100) + '%');
-    $('t-now').textContent = fmtTime(Math.min(r.position, d)); $('t-end').textContent = fmtTime(r.duration || 0);
+    $('t-now').textContent = fmtTime(Math.min(r.position, d)); $('t-end').textContent = fmtLeft(Math.min(r.position, d), r.duration || 0);
   }
   function resumeLast() {
     const r = state.resume;
@@ -4217,7 +4219,7 @@ input[type="range"].slider:disabled { cursor: default; }
     seek.value = p;
     seek.style.setProperty('--p', d ? (p / d * 100) + '%' : '0%');
     $('t-now').textContent = fmtTime(p);
-    $('t-end').textContent = fmtTime(d);
+    $('t-end').textContent = fmtLeft(p, d);
   }
   function startTick() {
     if (state.tick || document.hidden) return;
@@ -5396,6 +5398,7 @@ input[type="range"].slider:disabled { cursor: default; }
       const d = +seek.max || 1;
       seek.style.setProperty('--p', (seek.value / d * 100) + '%');
       $('t-now').textContent = fmtTime(+seek.value);
+      if (state.pb) $('t-end').textContent = fmtLeft(+seek.value, state.pb.duration);
     });
     seek.addEventListener('change', () => {
       state.seeking = false;
