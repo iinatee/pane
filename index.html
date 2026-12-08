@@ -325,6 +325,12 @@ body.lite .glass { background: var(--glass-solid); box-shadow: 0 1px 0 var(--rim
 .look-row .slider { grid-column: 1 / -1; }
 .look-pop input[type="range"].slider::-webkit-slider-thumb { opacity: 1; }
 .look-pop input[type="range"].slider::-moz-range-thumb { opacity: 1; }
+.look-switch { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.look-switch input { appearance: none; -webkit-appearance: none; margin: 0; flex: none; width: 32px; height: 18px; border-radius: 999px; background: var(--rim); position: relative; cursor: pointer; transition: background-color .15s; }
+.look-switch input::after { content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.3); transition: transform .15s; }
+.look-switch input:checked { background: var(--accent); }
+.look-switch input:checked::after { transform: translateX(14px); }
+.look-switch input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .look-actions { display: flex; justify-content: center; gap: 4px; flex-wrap: wrap; }
 .look-reset { justify-self: center; padding: 4px 10px; border-radius: 999px; font-size: 12px; color: var(--muted); }
 .look-reset:hover { background: var(--hover); color: var(--fg); }
@@ -601,7 +607,12 @@ body.lite .glass { background: var(--glass-solid); box-shadow: 0 1px 0 var(--rim
 }
 .play-btn svg.i { width: 22px; height: 22px; }
 .play-btn:disabled { opacity: .4; cursor: default; }
-.repeat-btn { position: relative; }
+.repeat-btn, #shuffle { position: relative; }
+/* Shuffle and repeat when on: accent colour, a tinted backing and a dot underneath, so it shows at a glance. */
+#shuffle[aria-pressed="true"], .repeat-btn[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 18%, transparent); }
+#shuffle[aria-pressed="true"]::before, .repeat-btn[aria-pressed="true"]::before {
+  content: ""; position: absolute; left: 50%; bottom: 3px; width: 4px; height: 4px; margin-left: -2px; border-radius: 50%; background: currentColor;
+}
 .repeat-btn[data-mode="track"]::after { content: "1"; position: absolute; top: 5px; right: 5px; font-size: 9px; font-weight: 800; line-height: 1; }
 .progress { display: flex; align-items: center; gap: 10px; width: 100%; max-width: 560px; }
 .progress span { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; min-width: 3.2em; }
@@ -854,12 +865,13 @@ input[type="range"].slider:disabled { cursor: default; }
     <ul class="playlists" id="playlists" aria-label="Playlists"></ul>
     <div class="side-foot">
       <span class="who" id="who"></span>
-      <button class="icon-btn" id="effects" type="button" aria-expanded="false" aria-controls="look-pop" title="Colour and brightness" aria-label="Colour and brightness"><svg class="i"><use href="#i-drop"/></svg></button>
-      <div class="look-pop" id="look-pop" role="dialog" aria-label="Colour and brightness" hidden>
+      <button class="icon-btn" id="effects" type="button" aria-expanded="false" aria-controls="look-pop" title="Customise" aria-label="Customise"><svg class="i"><use href="#i-drop"/></svg></button>
+      <div class="look-pop" id="look-pop" role="dialog" aria-label="Customise" hidden>
         <label class="look-row">Colour<output id="look-colour-v" for="look-colour"></output>
           <input type="range" class="slider" id="look-colour" min="0" max="100" step="5" value="50"></label>
         <label class="look-row">Brightness<output id="look-bright-v" for="look-bright"></output>
           <input type="range" class="slider" id="look-bright" min="0" max="100" step="5" value="50"></label>
+        <label class="look-switch">Shuffle when I start music<input type="checkbox" id="shuffle-default" role="switch"></label>
         <div class="look-actions">
           <button class="look-reset" id="look-reset" type="button">Reset colours</button>
           <button class="look-reset" id="layout-reset" type="button">Reset layout</button>
@@ -3440,7 +3452,62 @@ input[type="range"].slider:disabled { cursor: default; }
     if (Date.now() > x.until || uri === x.uri) { state.expect = null; return false; }
     return true;
   }
-  async function startPlayback(body, t) {
+  // ---------- shuffle ----------
+  const shuffleDefault = () => store.get('shuffleDefault') === true;
+  const shuffling = () => shuffleDefault() || !!(state.pb && state.pb.shuffle);
+  // What Spotify itself calls this list, so it can play (and shuffle) all of it, not just what's loaded here.
+  function viewContext(v) {
+    if (!v) return null;
+    if (v.type === 'playlist' || v.type === 'album') return v.uri || null;
+    if (v.type === 'liked') return state.me && state.me.id && !state.noLikedCtx ? `spotify:user:${state.me.id}:collection` : null;
+    return null;
+  }
+  // Starts music, turning shuffle on first when that's the chosen default, so Spotify shuffles from the start.
+  async function startMusic(body, t, listFrom) {
+    const want = shuffleDefault() && !(state.pb && state.pb.shuffle);
+    let done = false;
+    if (want) {
+      holdMode('shuffle', true);
+      if (state.pb) setPlayback(Object.assign({}, state.pb, { shuffle: true, position: currentPos() }));
+      const target = isRemote() || !state.deviceId ? {} : { device_id: state.deviceId };
+      try { await api('/me/player/shuffle', { method: 'PUT', query: Object.assign({ state: 'true' }, target) }); done = true; } catch (e) { /* not active yet: set it once playing */ }
+    }
+    await startPlayback(body, t, listFrom);
+    if (want && !done) {
+      holdMode('shuffle', true);
+      api('/me/player/shuffle', { method: 'PUT', query: Object.assign({ state: 'true' }, targetQuery()) }).catch(handleError);
+    }
+  }
+  // Plays the songs shown, in the order shown (up to 100), from song i.
+  function playList(i, t) {
+    const v = state.view;
+    const order = state.order.length ? state.order : visibleIndices();
+    const uris = order.slice(Math.max(0, order.indexOf(i))).map((j) => state.tracks[j]).filter((x) => x.playable).map((x) => x.uri).slice(0, 100);
+    const ctx = viewContext(v);
+    return startMusic({ uris }, t, ctx ? { ctx, uris: new Set(uris) } : null);
+  }
+  // Plays the whole list from Spotify. If Spotify won't play Liked Songs as a whole, falls back to the songs shown.
+  async function playContext(body, t, i) {
+    try {
+      await startMusic(body, t);
+    } catch (e) {
+      if (e.status === 400 && /:collection$/.test(body.context_uri || '') && i !== undefined) {
+        state.noLikedCtx = true;
+        return playList(i, t || state.tracks[i]);
+      }
+      throw e;
+    }
+  }
+  // Shuffle switched on while playing a sorted list (a list of songs, not the list itself): carry on from the
+  // same song and moment, but as the whole list so the shuffle covers all of it.
+  function widenShuffle(from) {
+    const pb = state.pb;
+    if (!pb || pb.contextUri || !from || !from.uris.has(pb.uri)) return;
+    startPlayback({ context_uri: from.ctx, offset: { uri: pb.uri }, position_ms: Math.round(currentPos()) }, null)
+      .catch((e) => { if (e.status === 400 && /:collection$/.test(from.ctx)) state.noLikedCtx = true; else handleError(e); });
+  }
+  async function startPlayback(body, t, listFrom) {
+    state.listFrom = listFrom || null;
     if (isRemote()) {
       if (remoteBlocked()) return;
       const prev = expectTrack(t);
@@ -3523,17 +3590,23 @@ input[type="range"].slider:disabled { cursor: default; }
     const t = state.tracks[i];
     if (!t || !t.playable) return Promise.resolve();
     if (v.type === 'queue') return playFromQueue(i);
+    const ctx = viewContext(v);
     // In its own order, a playlist or album plays on from the chosen song as itself (even mid-search).
-    if ((v.type === 'playlist' || v.type === 'album') && state.sort === 'custom') return startPlayback({ context_uri: v.uri, offset: { position: i } }, t);
+    if (ctx && v.type !== 'liked' && state.sort === 'custom') return playContext({ context_uri: ctx, offset: { position: i } }, t, i);
+    // Liked Songs newest first, or any list while shuffling (the order shown doesn't matter then), plays
+    // the whole list from Spotify, starting with the chosen song.
+    if (ctx && (isNaturalOrder() || shuffling())) return playContext({ context_uri: ctx, offset: { uri: t.uri } }, t, i);
     // Sorted lists and other views play the songs in the order shown, from the chosen one down.
-    const order = state.order.length ? state.order : visibleIndices();
-    const uris = order.slice(Math.max(0, order.indexOf(i))).map((j) => state.tracks[j]).filter((x) => x.playable).map((x) => x.uri).slice(0, 100);
-    return startPlayback({ uris }, t);
+    return playList(i, t);
   }
   function playCollection() {
     const v = state.view;
     if (!v) return Promise.resolve();
-    if ((v.type === 'playlist' || v.type === 'album') && state.sort === 'custom') return startPlayback({ context_uri: v.uri });
+    const ctx = viewContext(v);
+    if (ctx && (isNaturalOrder() || shuffling())) {
+      const first = (state.order.length ? state.order : visibleIndices()).find((i) => state.tracks[i] && state.tracks[i].playable);
+      return playContext({ context_uri: ctx }, null, first);
+    }
     if (v.type === 'home' || v.type === 'lyrics' || v.type === 'search' || v.type === 'queue') {
       toast('Pick a song to start.');
       return Promise.resolve();
@@ -4018,6 +4091,7 @@ input[type="range"].slider:disabled { cursor: default; }
     $('seek').disabled = locked || pb.noSeek;
 
     $('shuffle').setAttribute('aria-pressed', pb.shuffle ? 'true' : 'false');
+    $('shuffle').title = pb.shuffle ? 'Shuffle: on' : 'Shuffle: off';
     const mode = ['off', 'context', 'track'].includes(pb.repeat) ? pb.repeat : 'off';
     const rep = $('repeat');
     rep.dataset.mode = mode;
@@ -4536,7 +4610,7 @@ input[type="range"].slider:disabled { cursor: default; }
   function playFromLibrary(uri) {
     activateIfHere();
     if (state.pb && state.pb.contextUri === uri && (isLocal() || isRemote())) { togglePlayback(); return; }
-    startPlayback({ context_uri: uri }, null).catch(handleError);
+    startMusic({ context_uri: uri }, null).catch(handleError);
   }
   function libNote(msg, action) {
     const li = el('li', 'lib-note');
@@ -5288,17 +5362,20 @@ input[type="range"].slider:disabled { cursor: default; }
     $('next').addEventListener('click', skipNext);
     wireMediaKeys();
     // Shuffle and repeat change what plays next, so the queue is reloaded once Spotify has caught up.
-    const setMode = (key, value, path) => {
+    const setMode = (key, value, path, then) => {
       if (!state.pb || remoteBlocked()) return;
       holdMode(key, value);
       setPlayback(Object.assign({}, state.pb, { [key]: value, position: currentPos() }));
       queueChanged();
       api(path, { method: 'PUT', query: Object.assign({ state: String(value) }, targetQuery()) })
+        .then(() => { if (then) then(); })
         .catch((e) => { if (state.holds) delete state.holds[key]; handleError(e); })
         .finally(() => { if (isRemote()) pollSoon(400); });
     };
     $('shuffle').addEventListener('click', () => {
-      if (state.pb) setMode('shuffle', !state.pb.shuffle, '/me/player/shuffle');
+      if (!state.pb) return;
+      const on = !state.pb.shuffle, from = state.listFrom;
+      setMode('shuffle', on, '/me/player/shuffle', on && from ? () => widenShuffle(from) : null);
     });
     $('repeat').addEventListener('click', () => {
       if (state.pb) setMode('repeat', { off: 'context', context: 'track', track: 'off' }[state.pb.repeat] || 'off', '/me/player/repeat');
@@ -5364,6 +5441,8 @@ input[type="range"].slider:disabled { cursor: default; }
     };
     $('look-colour').addEventListener('input', onLook);
     $('look-bright').addEventListener('input', onLook);
+    $('shuffle-default').checked = shuffleDefault();
+    $('shuffle-default').addEventListener('change', (e) => store.set('shuffleDefault', e.target.checked));
     $('look-reset').addEventListener('click', () => applyLook({ colour: 50, bright: 50 }, true));
     // Panel widths and folding back to normal, with the queue showing again.
     $('layout-reset').addEventListener('click', () => {
